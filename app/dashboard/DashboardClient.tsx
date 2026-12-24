@@ -675,6 +675,11 @@ export default function DashboardClient({ userEmail }: { userEmail: string }) {
                                     onChange={(e) => setNewEntry({ ...newEntry, freeT4: parseFloat(e.target.value) || 0 })}
                                     className="w-full bg-gray-950 border border-gray-800 rounded p-2 text-sm text-white focus:outline-none focus:border-emerald-500"
                                 />
+                                {newEntry.freeT4 > 7.5 && (
+                                    <p className="text-[10px] text-amber-400 mt-1">
+                                        Looks like pmol/L? Divide by 12.87 (~{(newEntry.freeT4 / 12.87).toFixed(2)} ng/dL).
+                                    </p>
+                                )}
                             </div>
 
                             <div>
@@ -821,15 +826,57 @@ export default function DashboardClient({ userEmail }: { userEmail: string }) {
                                 <div className="bg-gray-950 p-4 rounded-lg border border-gray-800">
                                     <div className="text-xs text-gray-400">Predicted TSH (6-8 wks)</div>
                                     <div className="text-xl font-bold text-white">{result.predictedTsh} uIU/mL</div>
+                                    {result.predictedFt4 !== undefined && (
+                                        <div className="text-[10px] text-gray-500">Pred fT4: {result.predictedFt4} ng/dL</div>
+                                    )}
                                 </div>
                             </div>
+
+                            {result.fittedParameters && (
+                                <div className="p-4 bg-gray-950 border border-gray-800 rounded-lg text-xs space-y-2">
+                                    <strong className="text-emerald-300 block">Fitted Individual PK/PD Parameters:</strong>
+                                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-gray-300 font-mono">
+                                        <div>
+                                            <span className="text-gray-500 block font-sans">Absorption (η)</span>
+                                            <span>{(result.fittedParameters.absorptionEfficiency * 100).toFixed(0)}%</span>
+                                        </div>
+                                        <div>
+                                            <span className="text-gray-500 block font-sans">T4 Half-Life (t½)</span>
+                                            <span>{result.fittedParameters.t4HalfLifeDays} days</span>
+                                        </div>
+                                        <div>
+                                            <span className="text-gray-500 block font-sans">fT4 Setpoint (at TSH 1.5)</span>
+                                            <span>{result.fittedParameters.ft4SetpointNgDl} ng/dL</span>
+                                        </div>
+                                        <div>
+                                            <span className="text-gray-500 block font-sans">Native T4 at Target TSH</span>
+                                            <span>
+                                                {result.fittedParameters.maxEndogenousCapacityMcg > 0
+                                                    ? `${result.fittedParameters.endogenousAtTargetMcg} mcg/d (max ${result.fittedParameters.maxEndogenousCapacityMcg})`
+                                                    : '0 mcg/d (Athyreotic)'}
+                                            </span>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+
+                            {result.warnings && result.warnings.length > 0 && (
+                                <div className="p-4 bg-amber-950/40 border border-amber-800/70 rounded-lg text-xs space-y-1.5 text-amber-200">
+                                    <strong className="text-amber-300 block">Clinical &amp; Fit Notices:</strong>
+                                    <ul className="list-disc list-inside space-y-1 text-amber-200/90">
+                                        {result.warnings.map((w, idx) => (
+                                            <li key={idx}>{w}</li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            )}
 
                             <div className="p-4 bg-gray-950 border border-gray-800 rounded-lg text-xs space-y-2 text-gray-300">
                                 <strong className="text-emerald-300 block">Model Assumptions & Pharmacokinetic Notes:</strong>
                                 <ul className="list-disc list-inside space-y-1 text-gray-400">
-                                    <li><strong>Elimination Half-Life (t½):</strong> Levothyroxine requires ~6 to 8 weeks (4–5 elimination half-lives) to reach true thermodynamic steady-state.</li>
-                                    <li><strong>LBM Scaling:</strong> Peripheral volume of distribution and metabolic clearance rate scale strictly to Lean Body Mass rather than total body weight.</li>
-                                    <li><strong>Pituitary Axis:</strong> TSH feedback follows an inverse log-linear response relative to bioavailable steady-state T4.</li>
+                                    <li><strong>Elimination Half-Life (t½):</strong> Levothyroxine requires ~6 to 8 weeks (4–5 elimination half-lives) to reach true steady state, with slightly slower T4 turnover while hypothyroid.</li>
+                                    <li><strong>Coupled Thyroid Feedback:</strong> For intact/partial glands, native T4 output scales with TSH stimulation (SPINA-GT) so endogenous suppression during titration is accounted for.</li>
+                                    <li><strong>LBM &amp; Pituitary Setpoint:</strong> Distribution volume scales with DEXA or Lee (2017) waist-based Lean Body Mass, and the log-linear TSH–fT4 curve adapts to your personal fT4 setpoint.</li>
                                 </ul>
                             </div>
                         </div>
@@ -883,34 +930,35 @@ export default function DashboardClient({ userEmail }: { userEmail: string }) {
 
                     {/* Section 1: The Two Core Equations */}
                     <div className="border border-gray-800 bg-gray-900 rounded-xl p-6">
-                        <h3 className="text-lg font-semibold text-emerald-300 mb-3">1. Steady-State PK/PD Model</h3>
+                        <h3 className="text-lg font-semibold text-emerald-300 mb-3">1. Coupled Steady-State HPT-Axis PK/PD Model</h3>
                         <p className="mb-3">
-                            After ~6–8 weeks on a stable dose (4–5 elimination half-lives of T4), plasma concentrations reach a steady state.
-                            At this equilibrium, the model uses two algebraic equations:
+                            After ~6–8 weeks on a stable dose (4–5 elimination half-lives of T4), the hypothalamic–pituitary–thyroid (HPT) axis reaches a
+                            closed-loop equilibrium governed by two coupled steady-state equations:
                         </p>
 
                         <div className="bg-gray-950 rounded-lg p-4 font-mono text-xs space-y-3 border border-gray-800 mb-4">
                             <div>
-                                <span className="text-emerald-400">Free T4 Equation:</span>
-                                <div className="mt-1 text-gray-200">fT4<sub>ss</sub>(D) = α · (η · D + S<sub>end</sub>) / (k<sub>e</sub> · V<sub>d</sub>)&nbsp;&nbsp;&nbsp;[ng/dL]</div>
+                                <span className="text-emerald-400">Coupled T4 Mass Balance (PK + SPINA-GT Endogenous Feedback):</span>
+                                <div className="mt-1 text-gray-200">(k<sub>e,eff</sub>(fT4) · V<sub>d</sub> / α) · fT4 = η · D + G<sub>T</sub> · TSH / (D<sub>T</sub> + TSH)</div>
                             </div>
                             <div>
-                                <span className="text-emerald-400">TSH Equation (Hill Function):</span>
-                                <div className="mt-1 text-gray-200">TSH<sub>ss</sub>(fT4) = TSH<sub>max</sub> / (1 + (fT4 / EC<sub>50</sub>)<sup>γ</sup>)&nbsp;&nbsp;&nbsp;[mIU/L]</div>
+                                <span className="text-emerald-400">Pituitary TSH Response (Saturated Goede–Leow Exponential):</span>
+                                <div className="mt-1 text-gray-200">TSH(fT4) = TSH<sub>max</sub> / (1 + K<sub>0</sub> · exp(φ · (fT4 − f<sub>set</sub>)))&nbsp;&nbsp;&nbsp;[µIU/mL]</div>
                             </div>
                         </div>
 
                         <p className="text-gray-400 text-xs">
-                            The first equation models how your administered dose (D) and residual thyroid gland output (S<sub>end</sub>) combine to produce
-                            a circulating free T4 concentration. The second equation models how the pituitary gland reads that fT4 level and adjusts TSH secretion
-                            via a sigmoidal (Hill) suppression curve.
+                            Unlike naive additive models, endogenous secretion S<sub>end</sub>(TSH) = G<sub>T</sub> · TSH / (D<sub>T</sub> + TSH) naturally
+                            down-regulates when exogenous levothyroxine lowers TSH, and effective clearance k<sub>e,eff</sub>(fT4) accounts for slower T4 turnover
+                            during hypothyroidism (Nicoloff effect). The pituitary curve reduces to the clinical log-linear TSH ∝ exp(−φ·fT4) relationship across
+                            euthyroid and subclinical ranges while smoothly saturating at TSH<sub>max</sub> = 150 µIU/mL in severe hypothyroidism.
                         </p>
                     </div>
 
                     {/* Section 2: Patient-Specific Parameters */}
                     <div className="border border-gray-800 bg-gray-900 rounded-xl p-6">
                         <h3 className="text-lg font-semibold text-emerald-300 mb-3">2. Patient-Specific Parameters (θ)</h3>
-                        <p className="mb-3">The model estimates three unknown parameters unique to each patient:</p>
+                        <p className="mb-3">The model identifies up to four patient-specific parameters (three for total thyroidectomy, where G<sub>T</sub> is strictly locked to 0):</p>
 
                         <table className="w-full text-xs border-collapse">
                             <thead>
@@ -925,34 +973,40 @@ export default function DashboardClient({ userEmail }: { userEmail: string }) {
                                 <tr className="border-b border-gray-800">
                                     <td className="py-2 px-3 font-mono">η</td>
                                     <td className="py-2 px-3">Absorption Efficiency</td>
-                                    <td className="py-2 px-3 text-gray-400">Fraction of the oral dose that reaches systemic circulation</td>
-                                    <td className="py-2 px-3 font-mono">0.80 (80%)</td>
+                                    <td className="py-2 px-3 text-gray-400">Fraction of the oral dose reaching systemic circulation</td>
+                                    <td className="py-2 px-3 font-mono">0.80 ± 0.15 (bounds 0.20–1.00)</td>
                                 </tr>
                                 <tr className="border-b border-gray-800">
-                                    <td className="py-2 px-3 font-mono">S<sub>end</sub></td>
-                                    <td className="py-2 px-3">Endogenous T4 Production</td>
-                                    <td className="py-2 px-3 text-gray-400">Residual daily T4 output from remaining thyroid tissue (mcg/day)</td>
-                                    <td className="py-2 px-3 font-mono">
-                                        Intact: 40 · Partial: 15 · Total thyroidectomy: 0
-                                    </td>
+                                    <td className="py-2 px-3 font-mono">k<sub>e</sub></td>
+                                    <td className="py-2 px-3">Euthyroid Elimination Rate</td>
+                                    <td className="py-2 px-3 text-gray-400">First-order T4 clearance rate at euthyroidism (day⁻¹); mild age adjustment above 60</td>
+                                    <td className="py-2 px-3 font-mono">0.10 day⁻¹ (t½ ≈ 6.9 d, ~20% CV)</td>
+                                </tr>
+                                <tr className="border-b border-gray-800">
+                                    <td className="py-2 px-3 font-mono">f<sub>set</sub></td>
+                                    <td className="py-2 px-3">Personal fT4 Setpoint</td>
+                                    <td className="py-2 px-3 text-gray-400">Individual fT4 (ng/dL) corresponding to TSH = 1.5 µIU/mL; absorbs personal setpoint &amp; lab assay offsets</td>
+                                    <td className="py-2 px-3 font-mono">1.25 ± 0.18 ng/dL</td>
                                 </tr>
                                 <tr>
-                                    <td className="py-2 px-3 font-mono">k<sub>e</sub></td>
-                                    <td className="py-2 px-3">Elimination Rate</td>
-                                    <td className="py-2 px-3 text-gray-400">First-order rate constant for T4 clearance (day⁻¹). Reflects metabolism speed.</td>
-                                    <td className="py-2 px-3 font-mono">0.10 (t½ ≈ 7 days)</td>
+                                    <td className="py-2 px-3 font-mono">G<sub>T</sub></td>
+                                    <td className="py-2 px-3">Max Endogenous Capacity</td>
+                                    <td className="py-2 px-3 text-gray-400">Maximum TSH-stimulated native thyroid T4 output (mcg/day), scaled to LBM</td>
+                                    <td className="py-2 px-3 font-mono">
+                                        Intact: 1.15–1.45×LBM · Partial: 0.45×LBM · Thyroidectomy: 0 (locked)
+                                    </td>
                                 </tr>
                             </tbody>
                         </table>
 
                         <div className="mt-4 bg-gray-950 rounded-lg p-4 text-xs border border-gray-800">
-                            <span className="text-emerald-400 font-semibold">Fixed Parameters:</span>
+                            <span className="text-emerald-400 font-semibold">Fixed Physiological Constants:</span>
                             <ul className="mt-2 space-y-1 text-gray-400">
-                                <li><strong className="text-gray-300">V<sub>d</sub></strong> = 0.16 L/kg × Lean Body Mass — distribution volume, computed directly from your LBM</li>
-                                <li><strong className="text-gray-300">α</strong> = 0.014 — unit-conversion factor (free fraction × concentration units)</li>
-                                <li><strong className="text-gray-300">TSH<sub>max</sub></strong> = 100 mIU/L — maximum pituitary TSH secretion capacity</li>
-                                <li><strong className="text-gray-300">EC<sub>50</sub></strong> = 0.32 ng/dL — fT4 level at which TSH is 50% suppressed</li>
-                                <li><strong className="text-gray-300">γ</strong> = 3 — Hill coefficient controlling the steepness of TSH suppression</li>
+                                <li><strong className="text-gray-300">V<sub>d</sub></strong> = 0.17 L/kg × Lean Body Mass — derived from DEXA or Lee (2017) NHANES waist + height + age + weight equations</li>
+                                <li><strong className="text-gray-300">α</strong> = 0.0125 ng/dL per (µg/L) — free-T4 unit scaling calibrated to ~2.1–2.2 µg/kg LBM athyreotic full replacement (Santini et al.)</li>
+                                <li><strong className="text-gray-300">TSH<sub>max</sub></strong> = 150 µIU/mL, <strong className="text-gray-300">φ</strong> = 4.5 (ng/dL)⁻¹ — pituitary ceiling &amp; log-linear feedback slope</li>
+                                <li><strong className="text-gray-300">D<sub>T</sub></strong> = 2.75 µIU/mL — Michaelis–Menten half-maximal TSH stimulation constant (Dietrich SPINA-GT)</li>
+                                <li><strong className="text-gray-300">κ</strong> = 0.35 — state-dependent clearance sensitivity to thyroid status (Nicoloff effect)</li>
                             </ul>
                         </div>
                     </div>
@@ -961,40 +1015,38 @@ export default function DashboardClient({ userEmail }: { userEmail: string }) {
                     <div className="border border-gray-800 bg-gray-900 rounded-xl p-6">
                         <h3 className="text-lg font-semibold text-emerald-300 mb-3">3. Bayesian MAP Parameter Estimation</h3>
                         <p className="mb-3">
-                            Given your N historical lab records (each with a dose D<sub>i</sub>, measured TSH, and optionally fT4),
-                            the optimizer finds the θ = [η, S<sub>end</sub>, k<sub>e</sub>] that best explains all your data while staying
-                            anchored to population-average priors.
+                            Given your N historical lab records, a safeguarded <strong className="text-white">Levenberg–Marquardt (damped Gauss–Newton)</strong> optimizer
+                            minimizes the negative log-posterior in <strong className="text-white">log-TSH</strong> and fT4 space:
                         </p>
 
                         <div className="bg-gray-950 rounded-lg p-4 font-mono text-xs border border-gray-800 mb-4">
-                            <span className="text-emerald-400">Cost Function (minimized):</span>
+                            <span className="text-emerald-400">Negative Log-Posterior J(θ) (minimized):</span>
                             <div className="mt-2 text-gray-200">
-                                J(θ) = Σ<sub>i</sub> [ w<sub>TSH</sub> · (TSH<sub>i</sub> − TSH&#770;<sub>i</sub>)² + w<sub>fT4</sub> · (fT4<sub>i</sub> − fT4&#770;<sub>i</sub>)² ] + λ · ‖θ − θ<sub>prior</sub>‖²
+                                J(θ) = ½ Σ<sub>i</sub> w<sub>i</sub> [ ((ln TSH<sub>i</sub> − ln TSH&#770;<sub>i</sub>) / σ<sub>lnTSH</sub>)² + ((fT4<sub>i</sub> − fT4&#770;<sub>i</sub>) / σ<sub>fT4</sub>)² ] + ½ Σ<sub>j</sub> ((z<sub>j</sub> − z<sub>prior,j</sub>) / σ<sub>j</sub>)²
                             </div>
                         </div>
 
                         <ul className="space-y-2 text-xs text-gray-400">
                             <li>
-                                <strong className="text-gray-300">Data Terms:</strong> The squared differences between your measured TSH/fT4
-                                and what the model predicts at each historical dose. This forces the model to fit your actual lab results.
+                                <strong className="text-gray-300">Log-TSH Likelihood:</strong> TSH spans orders of magnitude log-normally; fitting ln(TSH) with
+                                σ<sub>lnTSH</sub> = 0.15 (~15% biological/assay CV) weights relative changes accurately across both low and severely elevated TSH.
                             </li>
                             <li>
-                                <strong className="text-gray-300">Regularization Term (λ · ‖θ − θ<sub>prior</sub>‖²):</strong> A penalty
-                                that pulls parameters toward population averages. This prevents overfitting when you have few data points
-                                (e.g., only 1 lab). As you add more labs, the data terms dominate and the model becomes increasingly personalized.
+                                <strong className="text-gray-300">fT4 Anchoring:</strong> When measured Free T4 (ng/dL) is provided (σ<sub>fT4</sub> = 0.10 ng/dL),
+                                it anchors your personal setpoint f<sub>set</sub> alongside TSH without fighting a rigid universal curve.
                             </li>
                             <li>
-                                <strong className="text-gray-300">Weights:</strong> TSH residuals carry w<sub>TSH</sub> = 1.0 (primary marker),
-                                fT4 residuals carry w<sub>fT4</sub> = 10.0 (supplementary, compensating for smaller absolute values in ng/dL).
+                                <strong className="text-gray-300">Calibrated Priors &amp; Recency Weighting:</strong> Tight, realistic clearance priors (~20% CV) prevent
+                                single-lab overfitting, while intact Hashimoto&apos;s histories spanning &gt; 6 months gently prioritize newer labs as gland function evolves.
                             </li>
                         </ul>
 
                         <div className="mt-4 p-3 bg-emerald-950/30 border border-emerald-800/50 rounded-lg text-xs">
                             <strong className="text-emerald-400">Why &quot;Bayesian&quot;?</strong>
                             <span className="text-gray-400 ml-1">
-                                With 1 lab record, the system has 3 unknowns but only 1–2 data points. Pure curve-fitting would be underdetermined.
-                                The Bayesian prior acts as a &quot;safety net&quot; — starting from population averages and adjusting only as far as the evidence justifies.
-                                Each additional titration cycle provides more evidence, progressively personalizing the model.
+                                On your first unmedicated lab, gut absorption (η) is unobservable and clearance stays anchored near population averages while
+                                residual gland capacity (G<sub>T</sub>) and setpoint (f<sub>set</sub>) adapt. Starting on your second lab (6–8 weeks post-dose),
+                                the optimizer directly learns your individualized dose–response slope.
                             </span>
                         </div>
                     </div>
@@ -1003,31 +1055,29 @@ export default function DashboardClient({ userEmail }: { userEmail: string }) {
                     <div className="border border-gray-800 bg-gray-900 rounded-xl p-6">
                         <h3 className="text-lg font-semibold text-emerald-300 mb-3">4. Optimal Dose Calculation</h3>
                         <p className="mb-3">
-                            Once the optimizer has found your personalized θ̂, the recommended dose D* is solved analytically by inverting
-                            the steady-state equations:
+                            Once θ̂ is fitted, the exact continuous dose D* required to hold your TSH at TSH<sub>target</sub> is solved analytically,
+                            automatically accounting for how much your native thyroid will down-regulate once TSH drops to target:
                         </p>
 
                         <div className="bg-gray-950 rounded-lg p-4 font-mono text-xs border border-gray-800 mb-4">
-                            <span className="text-emerald-400">Step 1 — Target fT4 from target TSH:</span>
+                            <span className="text-emerald-400">Step 1 — Personal Target fT4 from Target TSH:</span>
                             <div className="mt-1 text-gray-200 ml-4">
-                                fT4<sub>target</sub> = EC<sub>50</sub> · (TSH<sub>max</sub> / TSH<sub>target</sub> − 1)<sup>1/γ</sup>
+                                fT4<sub>target</sub> = f<sub>set</sub> + (1 / φ) · ln((TSH<sub>max</sub> / TSH<sub>target</sub> − 1) / K<sub>0</sub>)
                             </div>
                             <div className="mt-3">
-                                <span className="text-emerald-400">Step 2 — Dose from target fT4:</span>
+                                <span className="text-emerald-400">Step 2 — Exact Closed-Form Dose at Target Equilibrium:</span>
                                 <div className="mt-1 text-gray-200 ml-4">
-                                    D* = (k<sub>e</sub> · V<sub>d</sub> / α · fT4<sub>target</sub> − S<sub>end</sub>) / η
+                                    D* = ((k<sub>e,eff</sub>(fT4<sub>target</sub>) · V<sub>d</sub> / α) · fT4<sub>target</sub> − G<sub>T</sub> · TSH<sub>target</sub> / (D<sub>T</sub> + TSH<sub>target</sub>)) / η
                                 </div>
                             </div>
                         </div>
 
                         <ul className="space-y-2 text-xs text-gray-400">
                             <li>
-                                <strong className="text-gray-300">Quantization:</strong> The raw dose D* is rounded to the nearest
-                                available tablet strength (multiples of 12.5 mcg).
+                                <strong className="text-gray-300">Quantization:</strong> D* is rounded to commercially available 12.5 mcg steps (including 12.5 mcg half-tablet micro-doses).
                             </li>
                             <li>
-                                <strong className="text-gray-300">Safety Clamp:</strong> The final dose is clamped to the clinical range
-                                of 25–300 mcg/day regardless of the computed value.
+                                <strong className="text-gray-300">Safety Guardrails:</strong> Clamped to 0–300 mcg/day (returning 0 mcg when your current output already meets/exceeds target), with clinical notices for large jumps or age ≥ 60 gradual titration.
                             </li>
                         </ul>
                     </div>
@@ -1119,8 +1169,7 @@ export default function DashboardClient({ userEmail }: { userEmail: string }) {
                                 but significant interactions should be flagged to your physician.
                             </li>
                             <li>
-                                <strong className="text-gray-300">Antibodies:</strong> Anti-TPO and Anti-Tg values are stored for clinical reference
-                                but do <strong>not</strong> currently enter the dose calculation.
+                                <strong className="text-gray-300">Free T4 Units &amp; Antibodies:</strong> Free T4 must be entered in <strong>ng/dL</strong> (if a value looks like pmol/L, the solver flags it and excludes it rather than distorting the fit). Elevated Anti-TPO/TG or a confirmed Hashimoto&apos;s profile enables autoimmune prior calibration and long-term recency weighting.
                             </li>
                         </ul>
                     </div>

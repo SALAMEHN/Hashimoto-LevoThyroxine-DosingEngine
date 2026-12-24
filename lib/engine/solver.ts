@@ -1,78 +1,106 @@
-import { PatientProfile, LabRecord, EstimationResult } from './types'
+import type { PatientProfile, LabRecord, EstimationResult, FittedParameters } from './types'
 
-// ─── Steady-State PK/PD Model Constants ──────────────────────────────────────
+// ─── Clinically Grounded Steady-State HPT-Axis PK/PD Constants ───────────────
 //
-// The image formula:  fT4_ss(D) = (η · D + S_end) / (k_e · V_d)
-// produces concentration in mcg/L (dose in mcg/day ÷ clearance in L/day).
-// But measured fT4 is in ng/dL.  The conversion factor ALPHA accounts for:
-//   • 1 mcg/L = 100 ng/dL  (unit conversion)
-//   • Only ~0.02–0.03 % of plasma T4 is free  (free fraction)
-// Their product gives ALPHA ≈ 0.014, empirically calibrated so that a
-// thyroidectomy patient (S_end=0) on 100 mcg/day with LBM ≈ 55 kg yields
-// fT4 ≈ 1.3 ng/dL — matching clinical pharmacokinetic data.
+// 1. Coupled Steady-State PK with TSH-Dependent Endogenous Feedback (SPINA-GT):
 //
-// With ALPHA in place, k_e takes its true pharmacokinetic value (~0.1 day⁻¹,
-// corresponding to T4 half-life ≈ 7 days) and CL = k_e · V_d is a
-// physiologically realistic metabolic clearance rate (≈ 0.8–1.5 L/day).
+//      (k_e,eff(fT4) · V_d / α) · fT4 = η · D + G_T · TSH / (D_T + TSH)
 //
-// TSH_MAX, EC50, and GAMMA define the Hill/Michaelis-Menten pituitary response:
-//   TSH_ss(fT4) = TSH_max / (1 + (fT4 / EC50)^γ)
+//    • V_d = 0.17 L/kg × W_LBM  (~9.4 L for 55 kg LBM, ~12.8 L for 75 kg LBM;
+//      consistent with Oppenheimer / Dietrich V_d ≈ 10 L for an average adult).
+//    • α = 0.0125 ng/dL per (mcg/L)  — converts raw total T4 concentration
+//      (mcg/L) to free T4 (ng/dL), calibrated to Santini et al. (2005) and ATA
+//      guidelines (~2.1–2.2 mcg/kg LBM full replacement for athyreotic adults).
+//    • D_T = 2.75 µIU/mL  — Dietrich (SPINA-GT) Michaelis–Menten half-maximal
+//      TSH stimulation constant for native thyroid T4 secretion. When TSH drops
+//      on levothyroxine, endogenous secretion S_end(TSH) naturally down-regulates.
+//    • k_e,eff(fT4) = k_e · clamp(1 + κ · (fT4 − f_set) / f_set, 0.65, 1.50)
+//      with κ = 0.35 — captures Nicoloff et al. (1972) state-dependent T4
+//      clearance (slower turnover in hypothyroidism, faster as euthyroidism
+//      is restored).
 //
-// EC50 = 0.32 ng/dL is the fT4 at which TSH is half-maximally suppressed.
-// This lies in the hypothyroid range, which is physiologically correct: the
-// pituitary's TSH secretion is at its midpoint when the patient is moderately
-// hypothyroid, not when they are euthyroid.
+// 2. Individualizable Pituitary PD Model (Saturated Goede–Leow Exponential):
 //
-// TSH_MAX = 100 mIU/L covers the full range of observed TSH values in
-// clinical practice (severely hypothyroid patients can have TSH > 50).
+//      TSH(fT4) = TSH_max / (1 + K_0 · exp(φ · (fT4 − f_set)))
 //
-const ALPHA          = 0.014 // fT4 unit-conversion factor (free fraction × mcg/L→ng/dL)
-const TSH_MAX        = 100.0 // mIU/L  — maximum TSH secretion capacity
-const EC50           = 0.32  // ng/dL  — fT4 at 50 % TSH suppression
-const GAMMA          = 3.0   // Hill coefficient (sigmoidal steepness)
-const VD_PER_KG_LBM  = 0.16  // L/kg  — V_d = 0.16 L/kg × W_LBM (per image)
+//    where K_0 = TSH_max / TSH_ref − 1 (with TSH_ref = 1.5 µIU/mL).
+//    • Reduces to the Goede–Leow / Hoermann log-linear curve TSH ∝ exp(−φ·fT4)
+//      across the euthyroid, subclinical, and hyperthyroid ranges, while
+//      saturating smoothly toward TSH_max = 150 µIU/mL in severe hypothyroidism.
+//    • φ = 4.5 (ng/dL)⁻¹ captures steep human pituitary feedback sensitivity.
+//    • f_set (ng/dL) is fitted per patient (prior 1.25 ± 0.18 ng/dL), allowing
+//      both individual HPT setpoints and inter-assay fT4 offsets to be learned.
+//
+const ALPHA          = 0.0125 // ng/dL per (mcg/L) free-T4 scaling factor
+const VD_PER_KG_LBM  = 0.17   // L/kg LBM apparent distribution volume
+const TSH_MAX        = 150.0  // µIU/mL ceiling in severe overt hypothyroidism
+const TSH_REF        = 1.5    // µIU/mL reference TSH anchoring f_set
+const K0             = TSH_MAX / TSH_REF - 1 // 99.0
+const PHI            = 4.5    // (ng/dL)⁻¹ log-linear pituitary suppression slope
+const DT_TSH         = 2.75   // µIU/mL half-maximal TSH stimulation constant (SPINA-GT)
+const KAPPA_CL       = 0.35   // State-dependent clearance slope (Nicoloff effect)
 
-// ─── Optimizer Hyperparameters ────────────────────────────────────────────────
-const W_TSH  = 1.0   // TSH residual weight in cost function
-const W_FT4  = 10.0  // fT4 residual weight (fT4 in ng/dL has smaller residuals)
-const LAMBDA = 1.0   // Overall L2 regularization strength
+// ─── Bayesian MAP Likelihood & Prior Uncertainties ───────────────────────────
+// Noise sigmas reflect Andersen et al. (2002) biological + analytical variation:
+const SIGMA_LN_TSH = 0.15 // ~15 % relative TSH SD (log-normal scale)
+const SIGMA_FT4    = 0.10 // 0.10 ng/dL (~8 % CV)
 
-// Per-parameter prior uncertainty (σ) for normalized regularization.
-// The regularization term is:  λ · [ (η−ηp)²/σ_η² + (S−Sp)²/σ_S² + (k−kp)²/σ_k² ]
-// This prevents the numerically-larger S_end from dominating the L2 penalty.
-const REG_SIGMA_ETA  = 0.3   // η ranges ~[0.3, 1.0]
-const REG_SIGMA_SEND = 40.0  // S_end ranges ~[0, 100]
-const REG_SIGMA_KE   = 0.15  // k_e ranges ~[0.02, 0.5]
+// Population parameter priors (unconditional or scaled by LBM/age below):
+const ETA_PRIOR       = 0.80 // 80 % fasting oral LT4 bioavailability
+const SIGMA_ETA       = 0.15 // absorption prior SD
+const KE_PRIOR_BASE   = 0.10 // day⁻¹ euthyroid baseline (t½ ≈ 6.9 days)
+const SIGMA_LN_KE     = 0.20 // ~20 % inter-individual CV in euthyroid clearance
+const FSET_PRIOR      = 1.25 // ng/dL mid-normal euthyroid fT4 at TSH = 1.5
+const SIGMA_FSET      = 0.18 // individual setpoint + assay SD (ng/dL)
 
-const MAX_ITER = 5000
+// Sanity threshold above which entered Free T4 is almost certainly pmol/L (not ng/dL)
+const MAX_PLAUSIBLE_FT4_NG_DL = 7.5
+const PMOL_PER_NG_DL          = 12.87
 
-// Per-parameter gradient-descent learning rates.
-// Calibrated to the expected gradient magnitudes at population-average θ for
-// typical levothyroxine doses (25–300 mcg/day) and LBM values (40–120 kg).
-// k_e gradients are ~100× larger than η gradients due to the 1/k_e² dependence,
-// so LR_KE is proportionally smaller.
-const LR_ETA  = 5e-5  // learning rate for η  (absorption efficiency)
-const LR_SEND = 5e-1  // learning rate for S_end  (endogenous production)
-const LR_KE   = 5e-6  // learning rate for k_e  (clearance rate)
+const LM_MAX_ITER     = 100
+const LM_MAX_ATTEMPTS = 15
 
-// ─── LBM Helper ───────────────────────────────────────────────────────────────
+// ─── Anthropometric Helpers ──────────────────────────────────────────────────
+
+function computeAgeYears(recordDate: string, birthYear: number): number {
+    const parsedYear = new Date(recordDate).getUTCFullYear()
+    const refYear = Number.isFinite(parsedYear) ? parsedYear : new Date().getUTCFullYear()
+    const rawAge = refYear - birthYear
+    if (!Number.isFinite(rawAge)) return 40
+    return Math.max(18, Math.min(100, rawAge))
+}
 
 /**
- * Computes Lean Body Mass (kg) for a single lab record using the selected body
- * composition method. Falls back to 75 % of total body weight when neither
- * DEXA nor waist-circumference data are available.
- * LBM is clamped to [40 %, 95 %] of total body weight as a safety guard.
+ * Computes Lean Body Mass (kg) for a single lab record:
+ *   1. Direct DEXA LBM when selected and positive.
+ *   2. Lee et al. (2017, NHANES DXA-validated) anthropometric equation when
+ *      waist circumference and height are available (actually incorporates waistCm
+ *      and age alongside weight and height).
+ *   3. Boer (1984) weight + height fallback when waist is unavailable.
+ *   4. 75 % of total body weight fallback when height is unavailable.
+ * Clamped to [40 %, 95 %] of total body weight as a physiological guard.
  */
-function computeLbm(
+export function computeLbm(
     record: LabRecord & { antiTpo?: number; antiTg?: number },
     patient: PatientProfile
 ): number {
     const w = record.weightKg
     let lbm = w * 0.75
 
-    if (record.lbmMethod === 'dexa' && record.dexaLbmKg) {
+    if (record.lbmMethod === 'dexa' && record.dexaLbmKg && record.dexaLbmKg > 0) {
         lbm = record.dexaLbmKg
-    } else if (record.lbmMethod === 'waist' && record.waistCm && patient.heightCm) {
+    } else if (
+        record.lbmMethod === 'waist' &&
+        record.waistCm && record.waistCm > 0 &&
+        patient.heightCm && patient.heightCm > 0
+    ) {
+        const age = computeAgeYears(record.date, patient.birthYear)
+        // Lee et al. (2017) Br J Nutr / NHANES (R² = 0.91 men, 0.85 women)
+        lbm = patient.sex === 'male'
+            ? 19.363 + 0.001 * age + 0.064 * patient.heightCm + 0.756 * w - 0.366 * record.waistCm
+            : -10.683 - 0.039 * age + 0.186 * patient.heightCm + 0.383 * w - 0.043 * record.waistCm
+    } else if (patient.heightCm && patient.heightCm > 0) {
+        // Boer (1984) weight + height fallback
         lbm = patient.sex === 'male'
             ? 0.407 * w + 0.267 * patient.heightCm - 19.2
             : 0.252 * w + 0.473 * patient.heightCm - 48.3
@@ -81,146 +109,177 @@ function computeLbm(
     return Math.max(w * 0.4, Math.min(lbm, w * 0.95))
 }
 
-// ─── Steady-State Model Equations ────────────────────────────────────────────
+// ─── Coupled HPT-Axis PK/PD Equations ────────────────────────────────────────
 
 /**
- * Steady-state free T4 concentration (ng/dL) given dose D (mcg/day) and θ.
- *
- *   fT4_ss(D) = ALPHA · (η · D + S_end) / (k_e · V_d)
- *
- * ALPHA converts from the raw PK concentration (mcg/L) to measured fT4 (ng/dL),
- * encompassing the free fraction and unit conversion.
+ * State-dependent T4 clearance multiplier (Nicoloff et al., 1972):
+ * Clearance slows in hypothyroidism and accelerates toward hyperthyroidism.
  */
-function fT4Steady(D: number, eta: number, sEnd: number, ke: number, vd: number): number {
-    const kv = ke * vd
-    return kv < 1e-9 ? 0 : ALPHA * (eta * D + sEnd) / kv
+function keStateMultiplier(ft4: number, fSet: number): number {
+    const rel = (ft4 - fSet) / Math.max(fSet, 0.3)
+    return Math.max(0.65, Math.min(1.50, 1 + KAPPA_CL * rel))
 }
 
 /**
- * Steady-state TSH (mIU/L) from free T4 via the Hill/Michaelis-Menten model.
- *
- *   TSH_ss(fT4) = TSH_max / (1 + (fT4 / EC50)^γ)
+ * Steady-state TSH (µIU/mL) from free T4 (ng/dL) using the saturated
+ * Goede–Leow exponential pituitary response curve.
  */
-function tshSteady(ft4: number): number {
-    return TSH_MAX / (1 + Math.pow(Math.max(ft4, 1e-9) / EC50, GAMMA))
+export function tshSteady(ft4: number, fSet: number = FSET_PRIOR): number {
+    const exponent = Math.max(-50, Math.min(50, PHI * (ft4 - fSet)))
+    return TSH_MAX / (1 + K0 * Math.exp(exponent))
 }
 
-// ─── MAP Objective & Gradient ─────────────────────────────────────────────────
+/**
+ * Exact inverse of tshSteady(): target free T4 (ng/dL) for a desired TSH (µIU/mL).
+ */
+function ft4FromTsh(tsh: number, fSet: number): number {
+    const tClamped = Math.max(1e-4, Math.min(tsh, TSH_MAX - 1e-4))
+    const ratio = (TSH_MAX / tClamped - 1) / K0
+    return Math.max(0.05, fSet + Math.log(ratio) / PHI)
+}
 
 /**
- * Evaluates the MAP cost function J(θ) and its analytical gradient ∂J/∂θ
- * across all N historical titration cycles.
- *
- * Objective (from the image):
- *
- *   J(θ) = Σᵢ [ w_TSH·(TSH_i − T̂SH_i)² + w_fT4·(fT4_i − f̂T4_i)² ]
- *          + λ·‖θ − θ_prior‖²_normalized
- *
- * Analytical gradients via the chain rule (fT4 term omitted when unavailable):
- *
- *   ∂J/∂η     = Σᵢ −2·w_TSH·rTSH·(∂t/∂f)·(ALPHA·D/(ke·Vd))   + reg
- *   ∂J/∂S_end = Σᵢ −2·w_TSH·rTSH·(∂t/∂f)·(ALPHA/(ke·Vd))     + reg
- *   ∂J/∂k_e   = Σᵢ −2·w_TSH·rTSH·(∂t/∂f)·(−f/ke)             + reg
- *
- * where  ∂t/∂f = −TSH_max·γ·u / (f·(1+u)²),   u = (f/EC50)^γ
+ * Endogenous thyroid T4 secretion S_end(TSH) (mcg/day) governed by
+ * Michaelis–Menten TSH stimulation (Dietrich SPINA-GT).
  */
-function costAndGradient(
+function endogenousT4AtTsh(tsh: number, gT: number): number {
+    if (gT <= 0) return 0
+    const tSafe = Math.max(tsh, 0)
+    return gT * (tSafe / (DT_TSH + tSafe))
+}
+
+/**
+ * Solves the unique coupled steady-state equilibrium (fT4_ss, TSH_ss) for a
+ * given daily oral dose D (mcg/day) and parameter vector (eta, gT, ke, fSet):
+ *
+ *   H(f) = (k_e · keMult(f) · V_d / α) · f − G_T · TSH(f) / (D_T + TSH(f)) − η · D = 0
+ *
+ * Because the clearance term is strictly increasing in f and S_end(TSH(f)) is
+ * strictly decreasing in f, H(f) is strictly monotonically increasing on (0, ∞)
+ * and has a unique root solved to machine precision by safeguarded bisection.
+ */
+export function solveSteadyState(
+    D: number,
     eta: number,
-    sEnd: number,
+    gT: number,
     ke: number,
-    etaPrior: number,
-    sEndPrior: number,
-    kePrior: number,
-    cycles: Array<{ D: number; tsh: number; ft4?: number; vd: number }>
-): { cost: number; dEta: number; dSEnd: number; dKe: number } {
-    let cost = 0, dEta = 0, dSEnd = 0, dKe = 0
+    fSet: number,
+    vd: number
+): { ft4: number; tsh: number } {
+    const exogenousFlux = Math.max(0, eta * D)
+    const glandCap = Math.max(0, gT)
 
-    for (const { D, tsh, ft4, vd } of cycles) {
-        const f      = fT4Steady(D, eta, sEnd, ke, vd)
-        const t      = tshSteady(f)
-        const fSafe  = Math.max(f, 1e-9)
-        const kvSafe = Math.max(ke * vd, 1e-9)
+    if (exogenousFlux <= 0 && glandCap <= 0) {
+        const floorFt4 = 0.05
+        return { ft4: floorFt4, tsh: tshSteady(floorFt4, fSet) }
+    }
 
-        // TSH residual: rTSH = TSH_measured − TSH_predicted
-        const rTsh = tsh - t
-        cost += W_TSH * rTsh * rTsh
+    const residual = (f: number): number => {
+        const t = tshSteady(f, fSet)
+        const sEnd = endogenousT4AtTsh(t, glandCap)
+        const clEff = ke * keStateMultiplier(f, fSet) * vd
+        return (clEff / ALPHA) * f - sEnd - exogenousFlux
+    }
 
-        // ∂t/∂f = −TSH_max · γ · u / (f · (1+u)²)
-        const u    = Math.pow(fSafe / EC50, GAMMA)
-        const dtdf = -(TSH_MAX * GAMMA * u) / (fSafe * (1 + u) * (1 + u))
+    let lo = 1e-4
+    let hi = Math.max(
+        2.5,
+        (ALPHA * (exogenousFlux + glandCap)) / Math.max(0.65 * ke * vd, 1e-6) + 0.5
+    )
 
-        // Partials of fT4_ss wrt each parameter (ALPHA included)
-        // ∂f/∂η = ALPHA · D / (ke·Vd)
-        const dfde = ALPHA * D / kvSafe
-        // ∂f/∂S_end = ALPHA / (ke·Vd)
-        const dfds = ALPHA     / kvSafe
-        // ∂f/∂ke = −f / ke   [f already includes ALPHA, so this is correct]
-        const dfdk = -fSafe    / ke
+    if (residual(lo) >= 0) {
+        return { ft4: lo, tsh: tshSteady(lo, fSet) }
+    }
+    while (residual(hi) < 0 && hi < 100) {
+        hi *= 2
+    }
 
-        // TSH gradient contributions: −2·W_TSH·rTSH·(∂t/∂f)·(∂f/∂θ)
-        const gTsh = -2 * W_TSH * rTsh * dtdf
-        dEta  += gTsh * dfde
-        dSEnd += gTsh * dfds
-        dKe   += gTsh * dfdk
-
-        // fT4 residual (only included when the measurement exists and is positive)
-        if (ft4 !== undefined && ft4 > 0) {
-            const rFt4  = ft4 - f
-            cost        += W_FT4 * rFt4 * rFt4
-            const gFt4   = -2 * W_FT4 * rFt4
-            dEta  += gFt4 * dfde
-            dSEnd += gFt4 * dfds
-            dKe   += gFt4 * dfdk
+    for (let iter = 0; iter < 64; iter++) {
+        const mid = 0.5 * (lo + hi)
+        const val = residual(mid)
+        if (Math.abs(val) < 1e-11 || hi - lo < 1e-10) {
+            return { ft4: mid, tsh: tshSteady(mid, fSet) }
+        }
+        if (val < 0) {
+            lo = mid
+        } else {
+            hi = mid
         }
     }
 
-    // Normalized L2 regularization toward population priors:
-    // λ · [ (η−ηp)²/σ_η² + (S−Sp)²/σ_S² + (k−kp)²/σ_k² ]
-    const sigEta2  = REG_SIGMA_ETA  * REG_SIGMA_ETA
-    const sigSend2 = REG_SIGMA_SEND * REG_SIGMA_SEND
-    const sigKe2   = REG_SIGMA_KE   * REG_SIGMA_KE
+    const ft4 = 0.5 * (lo + hi)
+    return { ft4, tsh: tshSteady(ft4, fSet) }
+}
 
-    cost  += LAMBDA * (
-        (eta - etaPrior) ** 2 / sigEta2 +
-        (sEnd - sEndPrior) ** 2 / sigSend2 +
-        (ke - kePrior) ** 2 / sigKe2
-    )
-    dEta  += 2 * LAMBDA * (eta  - etaPrior)  / sigEta2
-    dSEnd += 2 * LAMBDA * (sEnd - sEndPrior) / sigSend2
-    dKe   += 2 * LAMBDA * (ke   - kePrior)   / sigKe2
+// ─── Small Dense Linear Solver (Gaussian Elimination with Partial Pivoting) ──
 
-    return { cost, dEta, dSEnd, dKe }
+function solveLinearSystem(A: number[][], b: number[]): number[] | null {
+    const n = b.length
+    const M = A.map((row, i) => [...row, b[i]])
+
+    for (let col = 0; col < n; col++) {
+        let pivot = col
+        for (let r = col + 1; r < n; r++) {
+            if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) {
+                pivot = r
+            }
+        }
+        if (pivot !== col) {
+            const tmp = M[col]
+            M[col] = M[pivot]
+            M[pivot] = tmp
+        }
+        if (Math.abs(M[col][col]) < 1e-14) {
+            return null
+        }
+        for (let r = col + 1; r < n; r++) {
+            const factor = M[r][col] / M[col][col]
+            for (let c = col; c <= n; c++) {
+                M[r][c] -= factor * M[col][c]
+            }
+        }
+    }
+
+    const x = new Array<number>(n).fill(0)
+    for (let r = n - 1; r >= 0; r--) {
+        let sum = M[r][n]
+        for (let c = r + 1; c < n; c++) {
+            sum -= M[r][c] * x[c]
+        }
+        x[r] = sum / M[r][r]
+    }
+    return x
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
+interface PreparedCycle {
+    date: string
+    D: number
+    tsh: number
+    ft4?: number
+    vd: number
+    weight: number
+}
+
 /**
- * Calculates the recommended levothyroxine dose using the Dynamic Model Fitting
- * Algorithm (per the referenced PK/PD specification).
+ * Calculates the recommended levothyroxine dose using a coupled HPT-axis
+ * steady-state PK/PD model fitted via Bayesian Maximum A Posteriori (MAP)
+ * estimation with a safeguarded Levenberg–Marquardt optimizer.
  *
- * At steady state (~6 weeks, 5 × T½ of T4) the continuous PK/PD model
- * simplifies to two algebraic equations:
+ * Parameter vector θ:
+ *   • η     — Oral absorption efficiency (prior 0.80 ± 0.15)
+ *   • k_e   — Euthyroid baseline T4 elimination rate (log-normal prior ln(0.10), σ = 0.20)
+ *   • f_set — Individual euthyroid fT4 setpoint at TSH = 1.5 µIU/mL (prior 1.25 ± 0.18 ng/dL)
+ *   • G_T   — Max native thyroid T4 secretory capacity (LBM-scaled; locked to 0 for total thyroidectomy)
  *
- *   fT4_ss(D) = ALPHA · (η · D + S_end) / (k_e · V_d)     [ng/dL]
- *   TSH_ss    = TSH_max / (1 + (fT4_ss / EC50)^γ)          [mIU/L]
+ * Objective (negative log-posterior, log-TSH + fT4 + normalized priors):
+ *   J(θ) = ½ Σᵢ wᵢ [ ((ln TSH_i − ln T̂SH_i) / σ_lnTSH)² + ((fT4_i − f̂T4_i) / σ_fT4)² ]
+ *        + ½ Σⱼ ((zⱼ − z_prior,j) / σⱼ)²
  *
- * where θ = [η, S_end, k_e] is an unknown patient-specific parameter vector:
- *   η       — Gut Absorption Efficiency  (fraction)
- *   S_end   — Residual Endogenous T4 Production  (mcg/day)
- *   k_e     — Clearance Rate  (day⁻¹)
- *
- * and V_d = 0.16 L/kg × W_LBM is computed directly from Lean Body Mass.
- *
- * Parameter Identification via Sequential MAP Fitting:
- * Given N historical titration cycles [(D₁,y₁), …, (Dₙ,yₙ)] where
- * yᵢ = [TSHᵢ, fT4ᵢ], θ̂ minimises the weighted residual sum of squares:
- *
- *   J(θ) = Σᵢ [ w_TSH·(TSH_i−T̂SH_i)² + w_fT4·(fT4_i−f̂T4_i)² ] + λ·‖θ−θ_prior‖²
- *
- * Optimal Dose Solve (with ALPHA conversion):
- * Once θ̂ is updated from the latest blood test, D* is solved analytically:
- *
- *   D* = (k_e · V_d / ALPHA · EC50 · (TSH_max/TSH_target − 1)^(1/γ) − S_end) / η
+ * Exact Closed-Form Dose Inversion:
+ *   fT4_target = f_set + (1/φ) · ln((TSH_max/TSH_target − 1) / (TSH_max/1.5 − 1))
+ *   D* = ((k_e,eff(fT4_target) · V_d / α) · fT4_target − G_T · TSH_target/(D_T + TSH_target)) / η
  */
 export function calculateMapDose(
     patient: PatientProfile,
@@ -230,8 +289,13 @@ export function calculateMapDose(
         throw new Error('At least one lab observation is required for Bayesian titration.')
     }
 
-    const latestLab = history[history.length - 1]
-    const weight    = latestLab.weightKg
+    // Sort defensively by date so latestLab is always chronological
+    const sortedHistory = [...history].sort(
+        (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
+    )
+
+    const latestLab = sortedHistory[sortedHistory.length - 1]
+    const weight = latestLab.weightKg
 
     if (!weight || weight <= 0) {
         throw new Error('Valid patient weight in kg is required for estimation.')
@@ -240,112 +304,339 @@ export function calculateMapDose(
         throw new Error('Valid measured TSH is required for calculation.')
     }
 
-    // ── 1. Per-record LBM and V_d  (V_d = 0.16 L/kg × W_LBM) ───────────────
-    const latestLbm = computeLbm(latestLab, patient)
-    const latestVd  = VD_PER_KG_LBM * latestLbm
+    const warnings: string[] = []
 
-    const cycles = history.map((rec) => {
+    // Detect Hashimoto's from profile flag OR elevated thyroid antibodies in history
+    const hasAutoimmuneEvidence =
+        patient.isHashimotos ||
+        sortedHistory.some((r) => (r.antiTpo ?? 0) > 35 || (r.antiTg ?? 0) > 40)
+
+    const latestLbm = computeLbm(latestLab, patient)
+    const latestVd = VD_PER_KG_LBM * latestLbm
+    const latestAge = computeAgeYears(latestLab.date, patient.birthYear)
+    const latestTimeMs = new Date(latestLab.date).getTime()
+
+    // ── 1. Prepare Longitudinal Cycles & Screen Input Units ──────────────────
+    const cycles: PreparedCycle[] = sortedHistory.map((rec) => {
         const lbm = computeLbm(rec, patient)
+        const vd = VD_PER_KG_LBM * lbm
+        const D = Math.max(0, rec.dailyDoseMcg ?? 0)
+
+        let ft4: number | undefined
+        if (rec.freeT4 !== undefined && rec.freeT4 > 0) {
+            if (rec.freeT4 > MAX_PLAUSIBLE_FT4_NG_DL) {
+                const approxNgDl = (rec.freeT4 / PMOL_PER_NG_DL).toFixed(2)
+                warnings.push(
+                    `Lab on ${rec.date} has Free T4 = ${rec.freeT4}, which looks like pmol/L rather than ng/dL (~${approxNgDl} ng/dL). It was excluded from the fit—please convert to ng/dL.`
+                )
+            } else {
+                ft4 = rec.freeT4
+            }
+        }
+
+        // Mild recency decay ONLY for intact Hashimoto's logs spanning > 6 months,
+        // reflecting gradual autoimmune loss of thyroid secretory capacity over years.
+        let recencyWeight = 1.0
+        if (
+            patient.thyroidStatus === 'intact' &&
+            hasAutoimmuneEvidence &&
+            Number.isFinite(latestTimeMs)
+        ) {
+            const recTimeMs = new Date(rec.date).getTime()
+            if (Number.isFinite(recTimeMs)) {
+                const daysAgo = Math.max(0, (latestTimeMs - recTimeMs) / (1000 * 60 * 60 * 24))
+                if (daysAgo > 180) {
+                    recencyWeight = Math.max(0.5, Math.exp((-Math.LN2 * (daysAgo - 180)) / 730))
+                }
+            }
+        }
+
         return {
-            D:   rec.dailyDoseMcg ?? 0,
+            date: rec.date,
+            D,
             tsh: rec.tshMeasured,
-            ft4: rec.freeT4 && rec.freeT4 > 0 ? rec.freeT4 : undefined,
-            vd:  VD_PER_KG_LBM * lbm,
+            ft4,
+            vd,
+            weight: recencyWeight,
         }
     })
 
-    // ── 2. Population priors θ_prior = [η, S_end, k_e] ──────────────────────
-    // S_end is conditioned on thyroid gland status: it represents the effective
-    // residual endogenous T4 production.
-    //   intact:              ~40 mcg/day (partially failing gland in Hashimoto's)
-    //   partial_resection:   ~15 mcg/day (reduced remnant)
-    //   total_thyroidectomy:   0 mcg/day (no native gland)
-    const sEndPriorByStatus: Record<string, number> = {
-        intact:              40,
-        partial_resection:   15,
-        total_thyroidectomy:  0,
+    // ── 2. Physiologically Scaled Population Priors ──────────────────────────
+    // Mild age adjustment to baseline T4 clearance above age 60 (max −20 %)
+    const ageClearanceFactor = Math.max(0.80, 1 - 0.005 * Math.max(0, latestAge - 60))
+    const kePrior = KE_PRIOR_BASE * ageClearanceFactor
+    const lnKePrior = Math.log(kePrior)
+
+    const hasNativeGland = patient.thyroidStatus !== 'total_thyroidectomy'
+
+    // LBM-scaled prior for max thyroid secretory capacity G_T (mcg/day)
+    const gTPrior =
+        patient.thyroidStatus === 'intact'
+            ? (hasAutoimmuneEvidence ? 1.15 : 1.45) * latestLbm
+            : patient.thyroidStatus === 'partial_resection'
+                ? 0.45 * latestLbm
+                : 0
+
+    const sigmaGT =
+        patient.thyroidStatus === 'intact'
+            ? 1.50 * latestLbm
+            : 0.80 * latestLbm
+
+    const maxGT =
+        patient.thyroidStatus === 'intact'
+            ? 6.0 * latestLbm
+            : 3.0 * latestLbm
+
+    // Parameter vector z = [η, ln(k_e), f_set, (G_T if native gland exists)]
+    const prior = hasNativeGland
+        ? [ETA_PRIOR, lnKePrior, FSET_PRIOR, gTPrior]
+        : [ETA_PRIOR, lnKePrior, FSET_PRIOR]
+
+    const sigma = hasNativeGland
+        ? [SIGMA_ETA, SIGMA_LN_KE, SIGMA_FSET, sigmaGT]
+        : [SIGMA_ETA, SIGMA_LN_KE, SIGMA_FSET]
+
+    const lb = hasNativeGland
+        ? [0.20, Math.log(0.04), 0.75, 0.0]
+        : [0.20, Math.log(0.04), 0.75]
+
+    const ub = hasNativeGland
+        ? [1.00, Math.log(0.25), 1.90, maxGT]
+        : [1.00, Math.log(0.25), 1.90]
+
+    const numParams = prior.length
+    const clampParams = (z: number[]): number[] =>
+        z.map((v, i) => Math.max(lb[i], Math.min(ub[i], v)))
+
+    // Residual vector r(z) such that J(z) = 0.5 * Σ r_k(z)²
+    const evalResiduals = (z: number[]): number[] => {
+        const eta = z[0]
+        const ke = Math.exp(z[1])
+        const fSet = z[2]
+        const gT = hasNativeGland ? z[3] : 0
+
+        const res: number[] = []
+        for (const c of cycles) {
+            const sqrtW = Math.sqrt(c.weight)
+
+            // Total thyroidectomy on D = 0 is a pre-initiation washout lab:
+            // steady-state PK flux is 0, so only the (fT4, TSH) PD pair is informative.
+            if (!hasNativeGland && c.D <= 0) {
+                if (c.ft4 !== undefined) {
+                    const tPd = tshSteady(c.ft4, fSet)
+                    res.push(
+                        (sqrtW * (Math.log(Math.max(tPd, 1e-4)) - Math.log(Math.max(c.tsh, 1e-4)))) /
+                        (SIGMA_LN_TSH * 1.5)
+                    )
+                }
+                continue
+            }
+
+            const { ft4, tsh } = solveSteadyState(c.D, eta, gT, ke, fSet, c.vd)
+            res.push(
+                (sqrtW * (Math.log(Math.max(tsh, 1e-4)) - Math.log(Math.max(c.tsh, 1e-4)))) /
+                SIGMA_LN_TSH
+            )
+            if (c.ft4 !== undefined) {
+                res.push((sqrtW * (ft4 - c.ft4)) / SIGMA_FT4)
+            }
+        }
+
+        // Gaussian priors in parameter space (log-normal for k_e)
+        for (let j = 0; j < numParams; j++) {
+            res.push((z[j] - prior[j]) / sigma[j])
+        }
+
+        return res
     }
-    const etaPrior  = 0.80
-    const sEndPrior = sEndPriorByStatus[patient.thyroidStatus] ?? 40
-    const kePrior   = 0.1    // day⁻¹  (T4 half-life ≈ 7 days → k_e = ln2/7 ≈ 0.1)
 
-    // ── 3. Gradient Descent MAP Optimizer ────────────────────────────────────
-    // Minimises J(θ) using gradient descent with per-parameter learning rates
-    // and hard physiological bounds on each parameter.
-    let eta  = etaPrior
-    let sEnd = sEndPrior
-    let ke   = kePrior
+    const evalCost = (r: number[]): number => {
+        let sumSq = 0
+        for (let i = 0; i < r.length; i++) sumSq += r[i] * r[i]
+        return 0.5 * sumSq
+    }
 
-    for (let iter = 0; iter < MAX_ITER; iter++) {
-        const { dEta, dSEnd, dKe } = costAndGradient(
-            eta, sEnd, ke,
-            etaPrior, sEndPrior, kePrior,
-            cycles
+    // ── 3. Safeguarded Levenberg–Marquardt MAP Optimizer ─────────────────────
+    let z = [...prior]
+    let r = evalResiduals(z)
+    let cost = evalCost(r)
+    let mu = 1e-2
+
+    for (let iter = 0; iter < LM_MAX_ITER; iter++) {
+        const m = r.length
+        const J: number[][] = Array.from({ length: m }, () => new Array<number>(numParams).fill(0))
+
+        // Central finite-difference Jacobian
+        for (let j = 0; j < numParams; j++) {
+            const eps = 1e-6 * Math.max(1, Math.abs(z[j]), sigma[j])
+            const zPlus = [...z]
+            const zMinus = [...z]
+            zPlus[j] = Math.min(ub[j], z[j] + eps)
+            zMinus[j] = Math.max(lb[j], z[j] - eps)
+            const denom = zPlus[j] - zMinus[j]
+            if (denom <= 0) continue
+
+            const rPlus = evalResiduals(zPlus)
+            const rMinus = evalResiduals(zMinus)
+            for (let i = 0; i < m; i++) {
+                J[i][j] = (rPlus[i] - rMinus[i]) / denom
+            }
+        }
+
+        // Normal equations: (JᵀJ + μ·diag(max(JᵀJ, 1))) Δz = −Jᵀr
+        const JTJ: number[][] = Array.from(
+            { length: numParams },
+            () => new Array<number>(numParams).fill(0)
         )
+        const JTr = new Array<number>(numParams).fill(0)
 
-        eta  -= LR_ETA  * dEta
-        sEnd -= LR_SEND * dSEnd
-        ke   -= LR_KE   * dKe
+        for (let a = 0; a < numParams; a++) {
+            let g = 0
+            for (let i = 0; i < m; i++) g += J[i][a] * r[i]
+            JTr[a] = g
+            for (let b = a; b < numParams; b++) {
+                let s = 0
+                for (let i = 0; i < m; i++) s += J[i][a] * J[i][b]
+                JTJ[a][b] = s
+                JTJ[b][a] = s
+            }
+        }
 
-        // Hard physiological bounds
-        eta  = Math.max(0.05, Math.min(eta,  1.00))   // absorption: 5–100 %
-        sEnd = Math.max(0.00, Math.min(sEnd, 200.0))   // endogenous: 0–200 mcg/day
-        ke   = Math.max(0.02, Math.min(ke,   1.00))    // k_e: t½ range ~0.7–35 days
+        let stepAccepted = false
+        let converged = false
 
-        // Early stop when all parameter updates become negligible
-        if (
-            Math.abs(dEta)  * LR_ETA  < 1e-9 &&
-            Math.abs(dSEnd) * LR_SEND < 1e-9 &&
-            Math.abs(dKe)   * LR_KE   < 1e-9
-        ) break
+        for (let attempt = 0; attempt < LM_MAX_ATTEMPTS; attempt++) {
+            const A = JTJ.map((row, a) =>
+                row.map((val, b) => (a === b ? val + mu * Math.max(val, 1.0) : val))
+            )
+            const rhs = JTr.map((v) => -v)
+            const dz = solveLinearSystem(A, rhs)
+
+            if (!dz) {
+                mu = Math.min(mu * 10, 1e10)
+                continue
+            }
+
+            const zTrial = clampParams(z.map((v, j) => v + dz[j]))
+            const rTrial = evalResiduals(zTrial)
+            const costTrial = evalCost(rTrial)
+
+            if (costTrial < cost) {
+                const relImprovement = (cost - costTrial) / Math.max(cost, 1e-12)
+                let maxNormStep = 0
+                for (let j = 0; j < numParams; j++) {
+                    maxNormStep = Math.max(maxNormStep, Math.abs(zTrial[j] - z[j]) / sigma[j])
+                }
+
+                z = zTrial
+                r = rTrial
+                cost = costTrial
+                mu = Math.max(mu / 3, 1e-9)
+                stepAccepted = true
+
+                if (relImprovement < 1e-10 && maxNormStep < 1e-7) {
+                    converged = true
+                }
+                break
+            } else {
+                mu = Math.min(mu * 5, 1e10)
+            }
+        }
+
+        if (!stepAccepted || converged) break
     }
 
-    // ── 4. Optimal Dose Inversion ─────────────────────────────────────────────
-    // Closed-form solution from inverting the steady-state system (per image),
-    // with ALPHA conversion factor:
-    //
-    //   fT4_target = EC50 · (TSH_max/TSH_target − 1)^(1/γ)
-    //   D* = (fT4_target · k_e · V_d / ALPHA − S_end) / η
-    //
-    const targetTsh = Math.max(patient.targetTsh || 1.5, 0.1)
-    const tshRatio  = TSH_MAX / targetTsh - 1
-    const rawD = tshRatio > 0
-        ? (ke * latestVd / ALPHA * EC50 * Math.pow(tshRatio, 1 / GAMMA) - sEnd) / eta
-        : 0
+    const etaHat = z[0]
+    const keHat = Math.exp(z[1])
+    const fSetHat = z[2]
+    const gTHat = hasNativeGland ? z[3] : 0
 
-    // ── 5. Quantization & Clinical Safety Clamp ───────────────────────────────
+    // ── 4. Exact Closed-Form Dose Inversion at Target TSH ────────────────────
+    const targetTsh = Math.max(0.05, Math.min(patient.targetTsh || 1.5, 10.0))
+    const ft4Target = ft4FromTsh(targetTsh, fSetHat)
+    const clAtTarget = keHat * keStateMultiplier(ft4Target, fSetHat) * latestVd
+    const sEndAtTarget = endogenousT4AtTsh(targetTsh, gTHat)
+
+    const rawD = ((clAtTarget / ALPHA) * ft4Target - sEndAtTarget) / etaHat
+
+    // ── 5. Quantization (12.5 mcg steps) & Clinical Guardrails ───────────────
     let recommendedDose = Math.round(rawD / 12.5) * 12.5
-    recommendedDose = Math.max(25, Math.min(recommendedDose, 300))
+    recommendedDose = Math.max(0, Math.min(recommendedDose, 300))
 
-    // ── 6. Predicted Steady-State TSH at Recommended Dose (6–8 wks) ──────────
-    const predictedFt4 = fT4Steady(recommendedDose, eta, sEnd, ke, latestVd)
-    const predictedTsh = parseFloat(tshSteady(predictedFt4).toFixed(2))
+    // ── 6. Steady-State Forecast at Recommended Dose (6–8 weeks) ─────────────
+    const predicted = solveSteadyState(recommendedDose, etaHat, gTHat, keHat, fSetHat, latestVd)
+    const predictedTsh = parseFloat(predicted.tsh.toFixed(2))
+    const predictedFt4 = parseFloat(predicted.ft4.toFixed(2))
 
-    // ── 7. Final Objective Value J(θ̂) ─────────────────────────────────────────
-    const { cost: objectiveRaw } = costAndGradient(
-        eta, sEnd, ke,
-        etaPrior, sEndPrior, kePrior,
-        cycles
-    )
-    const objectiveValue = parseFloat(objectiveRaw.toFixed(6))
+    // ── 7. Clinical Warnings & Interpretability Diagnostics ──────────────────
+    const currentDose = Math.max(0, latestLab.dailyDoseMcg ?? 0)
+    const doseDelta = recommendedDose - currentDose
+    const hasMedicatedHistory = cycles.some((c) => c.D > 0)
 
-    // ── 8. Output Assembly ────────────────────────────────────────────────────
-    // individualClearance = k_e · V_d  (L/day) — now physiologically realistic
-    const individualClearance = parseFloat((ke * latestVd).toFixed(2))
+    if (!hasMedicatedHistory) {
+        warnings.push(
+            'Baseline-only estimate (no prior medicated labs yet): oral absorption (η) and baseline clearance (k_e) remain near population averages until your first 6–8 week follow-up lab.'
+        )
+    }
+    if (rawD <= 6.25) {
+        warnings.push(
+            'Calculated requirement is at or below zero for your target TSH—your current thyroid output already meets or exceeds target. Review with your clinician before taking or changing levothyroxine.'
+        )
+    } else if (rawD > 300) {
+        warnings.push(
+            `Uncapped calculated dose (${rawD.toFixed(0)} mcg/day) exceeds the 300 mcg/day guardrail. Evaluate adherence, GI malabsorption, or interfering medications with your clinician.`
+        )
+    }
+    if (latestAge >= 60 && (doseDelta > 25 || (currentDose === 0 && recommendedDose > 50))) {
+        warnings.push(
+            'Age ≥ 60 note: guidelines (ATA) typically favor gradual titration (12.5–25 mcg increments) for cardiac safety rather than jumping straight to full target replacement.'
+        )
+    } else if (doseDelta >= 75) {
+        warnings.push(
+            `Large single-step increase (+${doseDelta} mcg/day). Clinicians often step up incrementally with 6–8 week lab checks to improve tolerability.`
+        )
+    }
+    if (
+        latestLab.freeT3 !== undefined &&
+        latestLab.freeT3 > 0 &&
+        latestLab.freeT3 < 3.1 &&
+        latestLab.freeT4 !== undefined &&
+        latestLab.freeT4 >= 1.4 &&
+        latestLab.freeT4 <= MAX_PLAUSIBLE_FT4_NG_DL
+    ) {
+        warnings.push(
+            `Latest Free T3 (${latestLab.freeT3} pmol/L) is low despite upper-normal Free T4 (${latestLab.freeT4} ng/dL), which may indicate reduced peripheral T4→T3 conversion—worth discussing with your clinician.`
+        )
+    }
 
-    const currentDose   = latestLab.dailyDoseMcg ?? 0
+    // ── 8. Assemble Output ───────────────────────────────────────────────────
+    const individualClearance = parseFloat((keHat * latestVd).toFixed(2))
+    const objectiveValue = parseFloat(cost.toFixed(4))
+
+    const fittedParameters: FittedParameters = {
+        absorptionEfficiency: parseFloat(etaHat.toFixed(3)),
+        eliminationRatePerDay: parseFloat(keHat.toFixed(4)),
+        t4HalfLifeDays: parseFloat((Math.LN2 / keHat).toFixed(1)),
+        maxEndogenousCapacityMcg: parseFloat(gTHat.toFixed(1)),
+        endogenousAtTargetMcg: parseFloat(sEndAtTarget.toFixed(1)),
+        ft4SetpointNgDl: parseFloat(fSetHat.toFixed(2)),
+    }
+
     const isUnmedicated = currentDose === 0
     const calculationNote = isUnmedicated
         ? `Initial Starting Dose (${latestLab.date}): Unmedicated baseline (TSH ${latestLab.tshMeasured} µIU/mL) -> Recommended ${recommendedDose} mcg/day`
         : `Titration Adjustment (${latestLab.date}): Current ${currentDose} mcg/day (TSH ${latestLab.tshMeasured} µIU/mL) -> Recommended ${recommendedDose} mcg/day`
 
     return {
-        recommendedDoseMcg:  recommendedDose,
-        leanBodyMassKg:      parseFloat(latestLbm.toFixed(1)),
-        latestWeightKg:      weight,
-        individualClearance: individualClearance,
-        predictedTsh:        predictedTsh,
-        objectiveValue:      objectiveValue,
-        calculationNote:     calculationNote,
+        recommendedDoseMcg: recommendedDose,
+        leanBodyMassKg: parseFloat(latestLbm.toFixed(1)),
+        latestWeightKg: weight,
+        individualClearance,
+        predictedTsh,
+        predictedFt4,
+        objectiveValue,
+        calculationNote,
+        fittedParameters,
+        warnings,
     }
 }
